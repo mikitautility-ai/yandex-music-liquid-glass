@@ -64,6 +64,7 @@ class YandexMusicApiClient(QObject):
     """Thread-safe Yandex Music API client for likes, dislikes, synced lyrics, and playlists."""
 
     synced = pyqtSignal(str)
+    likes_updated = pyqtSignal()             # lightweight incremental likes refresh
     lyrics_ready = pyqtSignal(str, object)   # (track_key, list[(sec, line)])
     toast_message = pyqtSignal(str)          # brief user feedback (e.g. "Добавлено в плейлист")
 
@@ -75,7 +76,11 @@ class YandexMusicApiClient(QObject):
         self._login: str = ""
         self._connected: bool = False
         self._status_text: str = "не подключена"
+        self._likes_revision: Optional[int] = None
+        self._poll_inflight: bool = False
 
+        # Track-ID index: tid -> (tid, aid, exact_keys, loose_keys)
+        self._liked_by_id: dict[str, tuple[str, str, list[tuple[str, str]], list[tuple[str, str]]]] = {}
         # Maps: (norm_artist, norm_title) -> (track_id, album_id)
         self._liked_exact: dict[tuple[str, str], tuple[str, str]] = {}
         self._liked_loose: dict[tuple[str, str], tuple[str, str]] = {}
@@ -107,6 +112,8 @@ class YandexMusicApiClient(QObject):
                 self._connected = False
                 self._uid = None
                 self._login = ""
+                self._likes_revision = None
+                self._liked_by_id.clear()
                 self._liked_exact.clear()
                 self._liked_loose.clear()
                 self._playlists.clear()
@@ -116,7 +123,48 @@ class YandexMusicApiClient(QObject):
             self._status_text = "синхронизация..."
         threading.Thread(target=self._sync_worker, args=(clean,), daemon=True).start()
 
-    def _api_request(self, path: str, token: str, post_data: Optional[dict] = None) -> dict:
+    @staticmethod
+    def _index_track_entry(
+        tr: dict,
+    ) -> Optional[tuple[str, str, list[tuple[str, str]], list[tuple[str, str]]]]:
+        tid = str(tr.get("id") or "")
+        title = norm_text(tr.get("title") or "")
+        if not title or not tid:
+            return None
+        albums = tr.get("albums") or []
+        aid = str(albums[0].get("id") or "") if albums else ""
+        version = norm_text(tr.get("version") or "")
+        full_title = f"{title} ({version})" if version else title
+        artists_list = [
+            norm_text(a.get("name") or "")
+            for a in (tr.get("artists") or [])
+            if a.get("name")
+        ]
+        artists_joined = ", ".join(artists_list)
+        first_artist = artists_list[0] if artists_list else ""
+        exact_keys: list[tuple[str, str]] = []
+        loose_keys: list[tuple[str, str]] = []
+        for t_var in {title, full_title}:
+            exact_keys.append((artists_joined, t_var))
+            if first_artist:
+                loose_keys.append((first_artist, t_var))
+        return (tid, aid, exact_keys, loose_keys)
+
+    def _rebuild_liked_maps_locked(self) -> None:
+        exact: dict[tuple[str, str], tuple[str, str]] = {}
+        loose: dict[tuple[str, str], tuple[str, str]] = {}
+        for tid, aid, exact_keys, loose_keys in self._liked_by_id.values():
+            pair = (tid, aid)
+            for k in exact_keys:
+                exact[k] = pair
+            for k in loose_keys:
+                loose[k] = pair
+        self._liked_exact = exact
+        self._liked_loose = loose
+
+    def _api_request(
+        self, path: str, token: str, post_data: Optional[dict] = None, timeout: int = 12
+    ) -> dict:
         url = f"{YM_API_BASE}{path}"
         headers = {
             "Authorization": f"OAuth {token}",
@@ -129,7 +177,7 @@ class YandexMusicApiClient(QObject):
             data_bytes = urllib.parse.urlencode(post_data).encode("utf-8")
             headers["Content-Type"] = "application/x-www-form-urlencoded"
         req = urllib.request.Request(url, data=data_bytes, headers=headers)
-        with urllib.request.urlopen(req, timeout=12) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
     def _sync_worker(self, token: str) -> None:
@@ -143,35 +191,20 @@ class YandexMusicApiClient(QObject):
 
             # 1. Fetch all liked track IDs
             likes_resp = self._api_request(f"/users/{uid}/likes/tracks", token)
-            track_refs = ((likes_resp.get("result") or {}).get("library") or {}).get("tracks") or []
+            library = (likes_resp.get("result") or {}).get("library") or {}
+            rev = library.get("revision")
+            track_refs = library.get("tracks") or []
             ids = [str(t["id"]) for t in track_refs if t.get("id")]
 
-            exact: dict[tuple[str, str], tuple[str, str]] = {}
-            loose: dict[tuple[str, str], tuple[str, str]] = {}
+            liked_by_id: dict[str, tuple[str, str, list[tuple[str, str]], list[tuple[str, str]]]] = {}
 
             for i in range(0, len(ids), 400):
                 chunk = ids[i : i + 400]
                 tr_resp = self._api_request("/tracks", token, {"track-ids": ",".join(chunk)})
                 for tr in tr_resp.get("result") or []:
-                    tid = str(tr.get("id") or "")
-                    albums = tr.get("albums") or []
-                    aid = str(albums[0].get("id") or "") if albums else ""
-                    title = norm_text(tr.get("title") or "")
-                    version = norm_text(tr.get("version") or "")
-                    full_title = f"{title} ({version})" if version else title
-                    artists_list = [
-                        norm_text(a.get("name") or "")
-                        for a in (tr.get("artists") or [])
-                        if a.get("name")
-                    ]
-                    artists_joined = ", ".join(artists_list)
-                    first_artist = artists_list[0] if artists_list else ""
-                    if not title or not tid:
-                        continue
-                    for t_var in {title, full_title}:
-                        exact[(artists_joined, t_var)] = (tid, aid)
-                        if first_artist:
-                            loose[(first_artist, t_var)] = (tid, aid)
+                    entry = self._index_track_entry(tr)
+                    if entry:
+                        liked_by_id[entry[0]] = entry
 
             # 2. Fetch user's custom playlists
             playlists: list[tuple[int, str]] = []
@@ -191,8 +224,9 @@ class YandexMusicApiClient(QObject):
                 self._uid = int(uid)
                 self._login = login
                 self._connected = True
-                self._liked_exact = exact
-                self._liked_loose = loose
+                self._likes_revision = rev if isinstance(rev, int) else None
+                self._liked_by_id = liked_by_id
+                self._rebuild_liked_maps_locked()
                 self._playlists = playlists
                 self._status_text = f"подключена ({login}, {len(ids)} ♥)"
                 msg = self._status_text
@@ -203,6 +237,67 @@ class YandexMusicApiClient(QObject):
                 self._status_text = f"ошибка: {exc}"
                 msg = self._status_text
             self.synced.emit(msg)
+
+    def poll_likes_async(self) -> None:
+        """Lightweight incremental poll for likes changed in Yandex Music desktop/mobile."""
+        with self._lock:
+            if not self._connected or not self._uid or not self._token or self._poll_inflight:
+                return
+            self._poll_inflight = True
+            uid, token = self._uid, self._token
+        threading.Thread(target=self._poll_likes_worker, args=(uid, token), daemon=True).start()
+
+    def _poll_likes_worker(self, uid: int, token: str) -> None:
+        changed = False
+        try:
+            likes_resp = self._api_request(f"/users/{uid}/likes/tracks", token, timeout=6)
+            library = (likes_resp.get("result") or {}).get("library") or {}
+            rev = library.get("revision")
+            track_refs = library.get("tracks") or []
+            current_ids = {str(t["id"]) for t in track_refs if t.get("id")}
+
+            with self._lock:
+                if self._token != token:
+                    return
+                known_ids = set(self._liked_by_id.keys())
+                if (
+                    isinstance(rev, int)
+                    and rev == self._likes_revision
+                    and current_ids == known_ids
+                ):
+                    return
+                removed_ids = known_ids - current_ids
+                added_ids = list(current_ids - known_ids)
+
+            new_entries: list[tuple[str, str, list[tuple[str, str]], list[tuple[str, str]]]] = []
+            for i in range(0, len(added_ids), 400):
+                chunk = added_ids[i : i + 400]
+                tr_resp = self._api_request("/tracks", token, {"track-ids": ",".join(chunk)}, timeout=8)
+                for tr in tr_resp.get("result") or []:
+                    entry = self._index_track_entry(tr)
+                    if entry:
+                        new_entries.append(entry)
+
+            with self._lock:
+                if self._token != token:
+                    return
+                for rid in removed_ids:
+                    self._liked_by_id.pop(rid, None)
+                for entry in new_entries:
+                    self._liked_by_id[entry[0]] = entry
+                if removed_ids or new_entries:
+                    self._rebuild_liked_maps_locked()
+                    changed = True
+                if isinstance(rev, int):
+                    self._likes_revision = rev
+                self._status_text = f"подключена ({self._login}, {len(current_ids)} ♥)"
+        except Exception:
+            pass
+        finally:
+            with self._lock:
+                self._poll_inflight = False
+        if changed:
+            self.likes_updated.emit()
 
     def _lookup_liked_pair(self, artist: str, title: str) -> Optional[tuple[str, str]]:
         na = norm_text(artist)
@@ -258,19 +353,34 @@ class YandexMusicApiClient(QObject):
             self._track_cache[key] = (tid, aid)
         return (tid, aid)
 
-    def _set_liked_local(self, artist: str, title: str, liked: bool, pair: tuple[str, str]) -> None:
+    def _set_liked_local(
+        self,
+        artist: str,
+        title: str,
+        liked: bool,
+        pair: tuple[str, str],
+        revision: Optional[int] = None,
+    ) -> None:
         na = norm_text(artist)
         nt = norm_text(title)
         first_a = na.split(",")[0].strip() if na else ""
+        tid, aid = pair
         with self._lock:
             if liked:
-                self._liked_exact[(na, nt)] = pair
-                if first_a:
-                    self._liked_loose[(first_a, nt)] = pair
+                exact_keys = [(na, nt)]
+                loose_keys = [(first_a, nt)] if first_a else []
+                nt_base = re.sub(r"\s*\([^)]*\)\s*$", "", nt).strip()
+                if nt_base and nt_base != nt:
+                    exact_keys.append((na, nt_base))
+                    if first_a:
+                        loose_keys.append((first_a, nt_base))
+                self._liked_by_id[tid] = (tid, aid, exact_keys, loose_keys)
             else:
-                self._liked_exact.pop((na, nt), None)
-                if first_a:
-                    self._liked_loose.pop((first_a, nt), None)
+                self._liked_by_id.pop(tid, None)
+            self._rebuild_liked_maps_locked()
+            if isinstance(revision, int):
+                self._likes_revision = revision
+            self._status_text = f"подключена ({self._login}, {len(self._liked_by_id)} ♥)"
 
     def set_like(self, artist: str, title: str, want_liked: bool) -> bool:
         with self._lock:
@@ -283,10 +393,11 @@ class YandexMusicApiClient(QObject):
                 return False
             tid = pair[0]
             if want_liked:
-                self._api_request(f"/users/{uid}/likes/tracks/add-multiple", token, {"track-ids": tid})
+                resp = self._api_request(f"/users/{uid}/likes/tracks/add-multiple", token, {"track-ids": tid})
             else:
-                self._api_request(f"/users/{uid}/likes/tracks/remove", token, {"track-ids": tid})
-            self._set_liked_local(artist, title, want_liked, pair)
+                resp = self._api_request(f"/users/{uid}/likes/tracks/remove", token, {"track-ids": tid})
+            rev = (resp.get("result") or {}).get("revision") if isinstance(resp, dict) else None
+            self._set_liked_local(artist, title, want_liked, pair, rev if isinstance(rev, int) else None)
             return True
         except Exception:
             return False

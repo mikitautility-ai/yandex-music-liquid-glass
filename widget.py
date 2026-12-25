@@ -797,6 +797,7 @@ class LiquidGlassWidget(QWidget):
 
         self.api = YandexMusicApiClient()
         self.api.synced.connect(self._on_api_synced)
+        self.api.likes_updated.connect(self._on_likes_updated)
         self.api.lyrics_ready.connect(self._on_lyrics_ready)
         self.api.toast_message.connect(self._show_toast)
 
@@ -808,6 +809,7 @@ class LiquidGlassWidget(QWidget):
         self.cover_small_pixmap: Optional[QPixmap] = None
         self.ambient_color = QColor(255, 196, 45)
         self.is_liked = False
+        self._like_local_lock_until = 0.0
 
         # Lyrics & Toast state
         self._lyrics_track_key = ""
@@ -900,9 +902,15 @@ class LiquidGlassWidget(QWidget):
         self._save_timer.setInterval(250)
         self._save_timer.timeout.connect(self.settings.save)
 
-        # Periodic API likes/playlists resync (every 3 min)
+        # Lightweight incremental likes poll (every 4s) for App -> Widget sync
+        self._likes_poll_timer = QTimer(self)
+        self._likes_poll_timer.setInterval(4_000)
+        self._likes_poll_timer.timeout.connect(self._poll_api_likes)
+        self._likes_poll_timer.start()
+
+        # Periodic full API likes/playlists resync (every 10 min)
         self._api_sync_timer = QTimer(self)
-        self._api_sync_timer.setInterval(180_000)
+        self._api_sync_timer.setInterval(600_000)
         self._api_sync_timer.timeout.connect(self._refresh_api)
         self._api_sync_timer.start()
 
@@ -1066,7 +1074,7 @@ class LiquidGlassWidget(QWidget):
         return self.settings.is_track_liked(snap.track_key)
 
     def _on_api_synced(self, _status: str) -> None:
-        if self.snapshot.connected:
+        if self.snapshot.connected and time.monotonic() >= self._like_local_lock_until:
             self.is_liked = self._resolve_is_liked(self.snapshot)
             if self.settings.data.get("show_lyrics", False):
                 self.api.request_lyrics_async(
@@ -1074,6 +1082,21 @@ class LiquidGlassWidget(QWidget):
                 )
         self._tray.setContextMenu(self._build_context_menu())
         self.update()
+
+    def _on_likes_updated(self) -> None:
+        if self.snapshot.connected and time.monotonic() >= self._like_local_lock_until:
+            new_liked = self._resolve_is_liked(self.snapshot)
+            if new_liked != self.is_liked:
+                self.is_liked = new_liked
+                self.update()
+
+    def _poll_api_likes(self) -> None:
+        if (
+            self.api.is_connected
+            and self.snapshot.connected
+            and time.monotonic() >= self._like_local_lock_until
+        ):
+            self.api.poll_likes_async()
 
     def _on_lyrics_ready(self, track_key: str, lines: list) -> None:
         if track_key != self.snapshot.track_key:
@@ -1120,6 +1143,7 @@ class LiquidGlassWidget(QWidget):
             self._paused_since = time.monotonic()
 
         if snap.track_key != prev_key:
+            self._like_local_lock_until = 0.0
             self._marquee_offset = 0.0
             self._marquee_pause_ticks = 45
             self.is_liked = self._resolve_is_liked(snap)
@@ -1128,7 +1152,7 @@ class LiquidGlassWidget(QWidget):
             if self.settings.data.get("show_lyrics", False) and snap.connected and snap.title:
                 self.api.request_lyrics_async(snap.track_key, snap.artist, snap.title)
             self._sync_window_size()
-        elif self.api.is_connected:
+        elif self.api.is_connected and time.monotonic() >= self._like_local_lock_until:
             self.is_liked = self._resolve_is_liked(snap)
 
         if (
@@ -2093,6 +2117,7 @@ class LiquidGlassWidget(QWidget):
         elif name == "like":
             want_liked = not self.is_liked
             self.is_liked = want_liked
+            self._like_local_lock_until = time.monotonic() + 3.5
             self.settings.set_track_liked(self.snapshot.track_key, want_liked)
             self._pulse_anim.stop()
             self._pulse_anim.setStartValue(0.0)
@@ -2108,6 +2133,7 @@ class LiquidGlassWidget(QWidget):
                 self.bridge.send_command("like")
         elif name == "dislike":
             self.is_liked = False
+            self._like_local_lock_until = time.monotonic() + 3.5
             self.settings.set_track_liked(self.snapshot.track_key, False)
             self._show_toast("👎 Дизлайк отправлен", 1.8)
             if self.api.is_connected and self.snapshot.title:
@@ -2120,8 +2146,11 @@ class LiquidGlassWidget(QWidget):
                 self.bridge.send_command("dislike")
 
     def _api_like_worker(self, artist: str, title: str, want_liked: bool) -> None:
-        if not self.api.set_like(artist, title, want_liked):
-            send_yandex_music_shortcut(0x46)
+        # 1. Toggle heart immediately in Yandex Music desktop UI without stealing focus
+        send_yandex_music_shortcut(0x46)
+        # 2. Idempotent API call guarantees server & local cache match want_liked
+        time.sleep(0.25)
+        self.api.set_like(artist, title, want_liked)
 
     def _api_dislike_worker(self, artist: str, title: str) -> None:
         self.api.dislike_track(artist, title)
